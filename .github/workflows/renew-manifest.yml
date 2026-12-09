@@ -45,6 +45,12 @@ jobs:
           data.signature=crypto.sign(null,payload(data),key).toString('base64');
           fs.writeFileSync(file,JSON.stringify(data,null,2)+'\n');
           gh(['release','upload',release.tagName,file,'--repo',repo,'--clobber']);
+          const status={version:data.version,renewedAt:data.publishedAt,expiresAt:data.expiresAt};
+          let previous;
+          try{previous=JSON.parse(gh(['api','repos/'+repo+'/contents/renewal.json']));}catch{}
+          const args=['api','--method','PUT','repos/'+repo+'/contents/renewal.json','-f','message=Renova validade de '+release.tagName,'-f','content='+Buffer.from(JSON.stringify(status,null,2)+'\n').toString('base64')];
+          if(previous?.sha)args.push('-f','sha='+previous.sha);
+          gh(args);
           fs.rmSync(dir,{recursive:true,force:true});
           console.log('Manifesto renovado para '+release.tagName+'. Instalador preservado.');
           JS

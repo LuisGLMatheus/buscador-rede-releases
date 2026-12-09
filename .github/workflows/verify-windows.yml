@@ -1,0 +1,89 @@
+name: Verificar instalador Windows
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Baixar e autenticar a publicação
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_PUBLIC_KEY: ${{ vars.BUSCADOR_UPDATE_PUBLIC_KEY }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $download=Join-Path $env:RUNNER_TEMP 'buscador-download'
+          New-Item -ItemType Directory -Path $download -Force | Out-Null
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern '*.exe' --pattern 'latest.json' --dir $download
+          if ($LASTEXITCODE -ne 0) { throw 'Download falhou' }
+          $env:BUSCADOR_DOWNLOAD=$download
+          @'
+          const fs=require('fs'),path=require('path'),crypto=require('crypto');
+          const d=process.env.BUSCADOR_DOWNLOAD,m=JSON.parse(fs.readFileSync(path.join(d,'latest.json')));
+          const payload=Buffer.from(JSON.stringify({schema:m.schema,appId:m.appId,version:m.version,file:m.file,sha512:m.sha512,size:m.size,publishedAt:m.publishedAt,expiresAt:m.expiresAt}));
+          if(m.schema!==1||m.appId!=='br.empresa.buscador-rede'||!/^\d+\.\d+\.\d+$/.test(m.version)||m.file!=='Buscador-da-Rede-Setup-'+m.version+'.exe'||Date.parse(m.expiresAt)<=Date.now())throw Error('Manifesto inválido');
+          if(!crypto.verify(null,payload,process.env.EXPECTED_PUBLIC_KEY,Buffer.from(m.signature,'base64')))throw Error('Assinatura inválida');
+          const data=fs.readFileSync(path.join(d,m.file));
+          if(data.length!==m.size||crypto.createHash('sha512').update(data).digest('hex')!==m.sha512)throw Error('Hash inválido');
+          console.log('Assinatura e instalador conferidos: '+m.version);
+          '@ | node
+          if ($LASTEXITCODE -ne 0) { throw 'Verificação falhou' }
+      - name: Instalar e verificar componentes e OCR em Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $download=Join-Path $env:RUNNER_TEMP 'buscador-download'
+          $manifest=Get-Content (Join-Path $download 'latest.json') -Raw | ConvertFrom-Json
+          $installer=Join-Path $download $manifest.file
+          $install=Join-Path $env:RUNNER_TEMP 'buscador-installed'
+          $process=Start-Process -FilePath $installer -ArgumentList "/S /D=$install" -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Instalador falhou: $($process.ExitCode)" }
+          Get-Process -Name 'Buscador da Rede' -ErrorAction SilentlyContinue | Stop-Process -Force
+          $exe=Join-Path $install 'Buscador da Rede.exe'
+          if (!(Test-Path $exe)) { throw 'Aplicativo instalado não encontrado' }
+          $env:ELECTRON_RUN_AS_NODE='1'
+          $env:BUSCADOR_INSTALL=$install
+          $env:BUSCADOR_DOWNLOAD=$download
+          $script=Join-Path $env:RUNNER_TEMP 'check-buscador.cjs'
+          @'
+          const fs=require('fs'),path=require('path'),assert=require('assert'),os=require('os');
+          const base=path.join(process.env.BUSCADOR_INSTALL,'resources','app.asar');
+          const fromApp=target=>require(path.join(base,target));
+          (async()=>{
+            const update=fromApp('electron/update.js'),docs=fromApp('electron/documents.js');
+            const pkg=fromApp('package.json');
+            const manifest=JSON.parse(fs.readFileSync(path.join(process.env.BUSCADOR_DOWNLOAD,'latest.json')));
+            assert.equal(pkg.version,manifest.version);
+            assert.equal(update.DEFAULT_TRUST.installerVerification,'signed-manifest');
+            await update.verifyInstaller(path.join(process.env.BUSCADOR_DOWNLOAD,manifest.file),manifest);
+            await update.verifyWindowsSignature(path.join(process.env.BUSCADOR_DOWNLOAD,manifest.file));
+            const feed=JSON.parse(fs.readFileSync(path.join(process.env.BUSCADOR_INSTALL,'resources','atualizacao.json')));
+            const checked=await update.checkForUpdate(feed.url,'1.1.3');
+            assert(checked.available);
+            const canvasModule=fromApp('node_modules/@napi-rs/canvas');
+            const canvas=canvasModule.createCanvas(1400,360),ctx=canvas.getContext('2d');
+            ctx.fillStyle='white';ctx.fillRect(0,0,1400,360);ctx.fillStyle='black';ctx.font='72px Arial';ctx.fillText('Orcamento teste 2048',60,200);
+            const jpeg=canvas.toBuffer('image/jpeg');
+            const command=Buffer.from('q 700 0 0 180 0 0 cm /Im1 Do Q');
+            const objects=[
+              Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+              Buffer.from('<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
+              Buffer.from('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 700 180] /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>'),
+              Buffer.concat([Buffer.from('<< /Type /XObject /Subtype /Image /Width 1400 /Height 360 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '+jpeg.length+' >>\nstream\n'),jpeg,Buffer.from('\nendstream')]),
+              Buffer.concat([Buffer.from('<< /Length '+command.length+' >>\nstream\n'),command,Buffer.from('\nendstream')])
+            ];
+            const chunks=[Buffer.from('%PDF-1.4\n')],offsets=[0];let length=chunks[0].length;
+            objects.forEach((object,i)=>{offsets.push(length);const chunk=Buffer.concat([Buffer.from((i+1)+' 0 obj\n'),object,Buffer.from('\nendobj\n')]);chunks.push(chunk);length+=chunk.length;});
+            chunks.push(Buffer.from('xref\n0 6\n0000000000 65535 f \n'+offsets.slice(1).map(n=>String(n).padStart(10,'0')+' 00000 n ').join('\n')+'\ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n'+length+'\n%%EOF'));
+            const pdf=path.join(os.tmpdir(),'buscador-windows-ocr.pdf');fs.writeFileSync(pdf,Buffer.concat(chunks));
+            const result=await docs.extract(pdf);
+            assert.match(result.text,/2048/);assert.equal(result.ocrPages.length,1);
+            fs.unlinkSync(pdf);
+            console.log('Windows: instalação, versão, manifesto, hash, atualização GitHub, biblioteca nativa e OCR passaram.');
+          })().catch(error=>{console.error(error);process.exitCode=1;});
+          '@ | Set-Content -Path $script -Encoding utf8
+          & $exe $script
+          if ($LASTEXITCODE -ne 0) { throw 'Validação do aplicativo falhou' }
