@@ -85,5 +85,9 @@ jobs:
             console.log('Windows: instalação, versão, manifesto, hash, atualização GitHub, biblioteca nativa e OCR passaram.');
           })().catch(error=>{console.error(error);process.exitCode=1;});
           '@ | Set-Content -Path $script -Encoding utf8
-          & $exe $script
-          if ($LASTEXITCODE -ne 0) { throw 'Validação do aplicativo falhou' }
+          $stdout=Join-Path $env:RUNNER_TEMP 'buscador-check-out.txt'
+          $stderr=Join-Path $env:RUNNER_TEMP 'buscador-check-error.txt'
+          $check=Start-Process -FilePath $exe -ArgumentList ('"'+$script+'"') -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          Get-Content $stdout -ErrorAction SilentlyContinue
+          Get-Content $stderr -ErrorAction SilentlyContinue
+          if ($check.ExitCode -ne 0) { throw "Validação do aplicativo falhou: $($check.ExitCode)" }
