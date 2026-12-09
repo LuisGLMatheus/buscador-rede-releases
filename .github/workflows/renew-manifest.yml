@@ -1,0 +1,50 @@
+name: Renovar manifesto de atualização
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
+permissions:
+  contents: write
+concurrency:
+  group: renew-manifest
+  cancel-in-progress: false
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SIGNING_KEY: ${{ secrets.BUSCADOR_UPDATE_SIGNING_KEY }}
+      EXPECTED_PUBLIC_KEY: ${{ vars.BUSCADOR_UPDATE_PUBLIC_KEY }}
+    steps:
+      - name: Validar e renovar somente a publicação atual
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import crypto from 'node:crypto';
+          import {execFileSync} from 'node:child_process';
+          const repo=process.env.GITHUB_REPOSITORY;
+          const gh=(args)=>execFileSync('gh',args,{encoding:'utf8'});
+          const release=JSON.parse(gh(['release','view','--repo',repo,'--json','tagName,isDraft,isPrerelease,assets']));
+          if(release.isDraft||release.isPrerelease||!/^v\d+\.\d+\.\d+$/.test(release.tagName))throw Error('Versão estável inválida.');
+          const dir=fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,'manifest-'));
+          gh(['release','download',release.tagName,'--repo',repo,'--pattern','latest.json','--dir',dir]);
+          const file=path.join(dir,'latest.json'),data=JSON.parse(fs.readFileSync(file,'utf8'));
+          const payload=d=>Buffer.from(JSON.stringify({schema:d.schema,appId:d.appId,version:d.version,file:d.file,sha512:d.sha512,size:d.size,publishedAt:d.publishedAt,expiresAt:d.expiresAt}));
+          const key=crypto.createPrivateKey(process.env.SIGNING_KEY);
+          const publicKey=crypto.createPublicKey(key);
+          if(publicKey.asymmetricKeyType!=='ed25519'||publicKey.export({type:'spki',format:'pem'}).trim()!==process.env.EXPECTED_PUBLIC_KEY.trim())throw Error('Chave de publicação incorreta.');
+          if(data.schema!==1||data.appId!=='br.empresa.buscador-rede'||data.version!==release.tagName.slice(1)||data.file!=='Buscador-da-Rede-Setup-'+data.version+'.exe'||!/^[a-f0-9]{128}$/.test(data.sha512)||!Number.isSafeInteger(data.size)||data.size<=0||data.size>1073741824)throw Error('Manifesto inválido.');
+          if(!crypto.verify(null,payload(data),publicKey,Buffer.from(data.signature||'','base64')))throw Error('Assinatura anterior inválida. Publicação não será renovada.');
+          if(!release.assets.some(asset=>asset.name===data.file&&asset.size===data.size))throw Error('Instalador correspondente ausente.');
+          const now=Date.now();
+          data.publishedAt=new Date(now).toISOString();
+          data.expiresAt=new Date(now+45*86400000).toISOString();
+          data.signature=crypto.sign(null,payload(data),key).toString('base64');
+          fs.writeFileSync(file,JSON.stringify(data,null,2)+'\n');
+          gh(['release','upload',release.tagName,file,'--repo',repo,'--clobber']);
+          fs.rmSync(dir,{recursive:true,force:true});
+          console.log('Manifesto renovado para '+release.tagName+'. Instalador preservado.');
+          JS
